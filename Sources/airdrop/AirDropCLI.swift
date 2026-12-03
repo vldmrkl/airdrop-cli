@@ -29,6 +29,19 @@ class AirDropCLI:  NSObject, NSApplicationDelegate, NSSharingServiceDelegate {
     private var individualSharingFailed = 0
     private var sharingStartTime: Date?
 
+    // NSSharingService.delegate is weak and nothing else retains the service or the
+    // anchor window, so keep strong references while AirDrop is using them.
+    private var activeService: NSSharingService?
+    private var anchorWindow: NSWindow?
+
+    // On recent macOS versions the delegate's didShareItems callback is not always
+    // delivered, which leaves the process running after AirDrop has finished.
+    // Watch the AirDrop panel and exit once it has closed.
+    private var panelWatcher: Timer?
+    private var panelWasShown = false
+    private var panelClosedAt: Date?
+    private let panelCloseGracePeriod: TimeInterval = 2
+
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         let argCount = Int(CommandLine.argc)
 
@@ -124,8 +137,10 @@ class AirDropCLI:  NSObject, NSApplicationDelegate, NSSharingServiceDelegate {
             shareItemsIndividually(service: service, filesToShare)
         } else {
             if service.canPerform(withItems: filesToShare) {
+                activeService = service
                 service.delegate = self
                 service.perform(withItems: filesToShare)
+                startWatchingPanel()
             } else {
                 // If we can't share all items at once, for example, when there is more than 1 URL, we need to share them individually
                 shareItemsIndividually(service: service, filesToShare)
@@ -174,9 +189,13 @@ class AirDropCLI:  NSObject, NSApplicationDelegate, NSSharingServiceDelegate {
                                          backing: .buffered,
                                          defer: false)
 
+        // The window is returned to AppKit, which closes it later; it must not be
+        // released on close as well, or the app crashes after a device is selected.
+        airDropMenuWindow.isReleasedWhenClosed = false
         airDropMenuWindow.center()
         airDropMenuWindow.level = .popUpMenu
         airDropMenuWindow.makeKeyAndOrderFront(nil)
+        anchorWindow = airDropMenuWindow
 
         return airDropMenuWindow
     }
@@ -200,13 +219,51 @@ class AirDropCLI:  NSObject, NSApplicationDelegate, NSSharingServiceDelegate {
         let remainingItemsAfterCurrent = Array(remainingItems.dropFirst())
         
         if service.canPerform(withItems: [currentItem]) {
+            activeService = service
             service.delegate = self
             service.perform(withItems: [currentItem])
+            startWatchingPanel()
             individualSharingItems = remainingItemsAfterCurrent
         } else {
             consoleIO.writeMessage("Cannot share: \(currentItem)", to: .error)
             individualSharingFailed += 1
             shareNextItem(service: service, remainingItems: remainingItemsAfterCurrent)
+        }
+    }
+
+    private func startWatchingPanel() {
+        panelWasShown = false
+        panelClosedAt = nil
+        guard panelWatcher == nil else { return }
+        panelWatcher = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.checkPanel()
+        }
+    }
+
+    private func checkPanel() {
+        let panelVisible = NSApp.windows.contains { $0 !== anchorWindow && $0.isVisible }
+
+        if panelVisible {
+            panelWasShown = true
+            panelClosedAt = nil
+            return
+        }
+
+        guard panelWasShown else { return }
+
+        // Give the delegate callbacks a moment to arrive before exiting on our own.
+        guard let closedAt = panelClosedAt else {
+            panelClosedAt = Date()
+            return
+        }
+
+        if Date().timeIntervalSince(closedAt) >= panelCloseGracePeriod {
+            if isIndividualSharing {
+                consoleIO.writeMessage("AirDrop panel closed: \(individualSharingSuccessful) successful, \(individualSharingFailed) failed")
+                exit(individualSharingFailed > 0 ? 1 : 0)
+            }
+            consoleIO.writeMessage("AirDrop panel closed.")
+            exit(0)
         }
     }
 
